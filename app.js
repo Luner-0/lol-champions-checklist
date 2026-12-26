@@ -1,293 +1,211 @@
 const STORAGE_KEY = 'lol_champ_status_v14';
 const THEME_KEY = 'lol_champ_theme_v1';
-const THEMES = new Set(['arcade','runic','freljord','zaun','piltover']);
+const THEMES = ['arcade','runic','freljord','zaun','piltover'];
+const MAX_HISTORY = 200;
+
+const $ = id => document.getElementById(id);
+const el = (tag, props) => Object.assign(document.createElement(tag), props);
+
 const STATE = {
     version:null,
-    champs:[],
-    status:loadStatus(),              // { id: 'none'|'won'|'24' }
-    filter:'',
-    views:{won:false,none:false},
-    undo:[],                          // history stack (past states)
-    redo:[]                           // future stack
+    champs:[],                 // { id, name, image, tags, letter }
+    status:loadStatus(),       // { id: 'won' | 'none' }
+    filter:'', view:'all', role:'', letter:'',
+    undo:[], redo:[]
 };
+const isWon = id => STATE.status[id] === 'won';
 
-// ---------- Persistence & notes ----------
+// ---------- Persistence, toast, theme ----------
 function loadStatus(){ try{ return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; } catch{ return {}; } }
-function saveStatus(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE.status)); note('Saved'); }
-function note(msg){ const el=document.getElementById('status'); el.textContent=msg; clearTimeout(note._t); note._t=setTimeout(()=> el.textContent='', 1200); }
-
-// ---------- Theme ----------
-function loadTheme(){
-    const saved = localStorage.getItem(THEME_KEY);
-    return THEMES.has(saved) ? saved : 'arcade';
-}
+function note(msg){ const t=$('status'); t.textContent=msg; t.classList.add('show'); clearTimeout(note._t); note._t=setTimeout(()=> t.classList.remove('show'), 1800); }
 function applyTheme(theme){
-    const choice = THEMES.has(theme) ? theme : 'arcade';
+    const choice = THEMES.includes(theme) ? theme : THEMES[0];
     document.documentElement.dataset.theme = choice;
     localStorage.setItem(THEME_KEY, choice);
-    const select = document.getElementById('themeSelect');
-    if (select) select.value = choice;
+    $('themeSelect').value = choice;
 }
-
-// ---------- Sticky fallback ----------
-(function stickyFallback(){
-    const tb = document.getElementById('toolbar');
-    const spacer = document.getElementById('toolbar-spacer');
-    if (!tb) return;
-    const startTop = tb.offsetTop;
-    function onScroll(){
-        if (window.scrollY > startTop && tb.getBoundingClientRect().top < 0) {
-            tb.classList.add('fixed');
-            spacer.style.height = tb.offsetHeight + 'px';
-        } else if (window.scrollY <= startTop) {
-            tb.classList.remove('fixed');
-            spacer.style.height = '0px';
-        }
-    }
-    window.addEventListener('scroll', onScroll, { passive:true });
-    window.addEventListener('resize', () => { if (tb.classList.contains('fixed')) spacer.style.height = tb.offsetHeight + 'px'; });
-    onScroll();
-})();
 
 // ---------- Data Dragon ----------
-async function getLatestVersion(){
-    const res = await fetch('https://ddragon.leagueoflegends.com/api/versions.json');
-    if(!res.ok) throw new Error('Failed to get versions');
-    return (await res.json())[0];
-}
 async function loadChampions(){
-    const v = await getLatestVersion();
-    STATE.version = v;
-    const res = await fetch(`https://ddragon.leagueoflegends.com/cdn/${v}/data/en_US/champion.json`);
+    const versions = await fetch('https://ddragon.leagueoflegends.com/api/versions.json');
+    if(!versions.ok) throw new Error('Failed to get versions');
+    STATE.version = (await versions.json())[0];
+    const res = await fetch(`https://ddragon.leagueoflegends.com/cdn/${STATE.version}/data/en_US/champion.json`);
     if(!res.ok) throw new Error('Failed to load champions');
-    const json = await res.json();
-    STATE.champs = Object.values(json.data)
-        .map(c => ({ id:c.id, name:c.name, image:c.image.full }))
+    STATE.champs = Object.values((await res.json()).data)
+        .map(c => ({ id:c.id, name:c.name, image:c.image.full, tags:c.tags, letter:c.name[0].toUpperCase() }))
         .sort((a,b)=> a.name.localeCompare(b.name));
 }
-function iconUrl(img){ return `https://ddragon.leagueoflegends.com/cdn/${STATE.version}/img/champion/${img}`; }
-function buildUrl(champ){ return `https://www.metasrc.com/lol/arena/build/${champ.id.toLowerCase()}`; }
+const iconUrl = img => `https://ddragon.leagueoflegends.com/cdn/${STATE.version}/img/champion/${img}`;
+const buildUrl = champ => `https://www.metasrc.com/lol/arena/build/${champ.id.toLowerCase()}`;
 
-// ---------- History (Undo / Redo) ----------
-const MAX_HISTORY = 200;
-function snapshot(obj){ return JSON.parse(JSON.stringify(obj)); }
-
-function pushHistory(prevStatus){
-    STATE.undo.push(prevStatus);
-    if (STATE.undo.length > MAX_HISTORY) STATE.undo.shift();
-    STATE.redo = []; // clear redo on new action
-    updateUndoRedoButtons();
-}
-function applyStatus(newStatus, silentNote){
+// ---------- Status changes with undo / redo ----------
+function commit(newStatus, msg){
     STATE.status = newStatus;
-    saveStatus();
-    if (silentNote) note(silentNote);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(newStatus));
+    if (msg) note(msg);
     render();
 }
-function undo(){
-    if (!STATE.undo.length) return;
-    const prev = STATE.undo.pop();
-    STATE.redo.push(snapshot(STATE.status));
-    applyStatus(prev, 'Undid');
-    updateUndoRedoButtons();
+function change(newStatus, msg){
+    STATE.undo.push(STATE.status);
+    if (STATE.undo.length > MAX_HISTORY) STATE.undo.shift();
+    STATE.redo = [];
+    commit(newStatus, msg);
 }
-function redo(){
-    if (!STATE.redo.length) return;
-    const next = STATE.redo.pop();
-    STATE.undo.push(snapshot(STATE.status));
-    applyStatus(next, 'Redid');
-    updateUndoRedoButtons();
+function setMany(ids, val, msg){
+    change({ ...STATE.status, ...Object.fromEntries(ids.map(id => [id, val])) }, msg);
 }
-function updateUndoRedoButtons(){
-    document.getElementById('btnUndo').disabled = STATE.undo.length === 0;
-    document.getElementById('btnRedo').disabled = STATE.redo.length === 0;
-}
+function undo(){ if (STATE.undo.length){ STATE.redo.push(STATE.status); commit(STATE.undo.pop(), 'Undone'); } }
+function redo(){ if (STATE.redo.length){ STATE.undo.push(STATE.status); commit(STATE.redo.pop(), 'Redone'); } }
 
-// Wrap status-changing ops
-function changeSingle(id, val){
-    const prev = snapshot(STATE.status);
-    STATE.status[id] = val;
-    pushHistory(prev);
-    applyStatus(STATE.status);
-}
-function changeMany(ids, val){
-    const prev = snapshot(STATE.status);
-    for (const id of ids) STATE.status[id] = val;
-    pushHistory(prev);
-    applyStatus(STATE.status);
-}
-
-// ---------- Counts, filters, visibility ----------
-function getCounts(){
-    let won=0, none=0;
-    for(const c of STATE.champs){
-        const st=STATE.status[c.id]||'none';
-        if(st==='won') won++; else none++;
-    }
-    return {won,none,total:STATE.champs.length};
-}
-function passFilters(st){
-    const {won,none}=STATE.views;
-    if(!won && !none) return true;
-    if(won && st==='won') return true;
-    if(none && st==='none') return true;
-    return false;
-}
-function getVisibleChampionIds(){
+// ---------- Filters ----------
+function visibleChamps(){
     const q = STATE.filter.trim().toLowerCase();
-    const itemsAll = q
-        ? STATE.champs.filter(c => c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q))
-        : STATE.champs;
-    return itemsAll
-        .filter(c => passFilters(STATE.status[c.id] || 'none'))
-        .map(c => c.id);
+    return STATE.champs.filter(c =>
+        (!q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)) &&
+        (!STATE.role || c.tags.includes(STATE.role)) &&
+        (!STATE.letter || c.letter === STATE.letter) &&
+        (STATE.view === 'all' || (STATE.view === 'won') === isWon(c.id)));
+}
+function resetFilters(){ Object.assign(STATE, { filter:'', view:'all', role:'', letter:'' }); render(); }
+
+function buildChips(){
+    const chip = (key, value) => { const b = el('button', { type:'button', className:'chip', textContent:value }); b.dataset[key] = value; return b; };
+    $('roles').replaceChildren(...[...new Set(STATE.champs.flatMap(c => c.tags))].sort().map(r => chip('role', r)));
+    $('letters').replaceChildren(...[...new Set(STATE.champs.map(c => c.letter))].map(l => chip('letter', l)));
 }
 
 // ---------- Render ----------
 function render(){
-    const grid=document.getElementById('grid');
-    const empty=document.getElementById('empty');
-    grid.innerHTML='';
+    const total = STATE.champs.length;
+    const won = STATE.champs.filter(c => isWon(c.id)).length;
+    $('progress').max = total || 1; $('progress').value = won;
+    $('wonCounter').textContent = `${won} / ${total}`;
+    $('pct').textContent = total ? `${Math.round(won / total * 100)}%` : '';
+    $('count-all').textContent = total; $('count-won').textContent = won; $('count-none').textContent = total - won;
 
-    const counts=getCounts();
-    document.getElementById('wonCounter').textContent=`Won: ${counts.won} / ${counts.total}`;
-    document.getElementById('count-won').textContent=counts.won;
-    document.getElementById('count-none').textContent=counts.none;
-
-    const ids = getVisibleChampionIds();
-    empty.hidden = ids.length !== 0;
-
-    for (const id of ids){
-        const champ = STATE.champs.find(x => x.id === id);
-        const st = STATE.status[id] || 'none';
-
-        const card=document.createElement('div');
-        card.className='champ'+(st==='won'?' status-won':'');
-        card.role='listitem';
-
-        const imgwrap=document.createElement('div');
-        imgwrap.className='imgwrap';
-        const img=document.createElement('img');
-        img.src=iconUrl(champ.image); img.alt=champ.name; img.loading='lazy';
-        imgwrap.appendChild(img);
-        // icon click: None ↔ Won
-        imgwrap.addEventListener('click',()=>{
-            const cur=STATE.status[id]||'none';
-            changeSingle(id, cur==='won'?'none':'won');
-        });
-
-        const nm=document.createElement('div'); nm.className='name'; nm.textContent=champ.name;
-
-        const pill=document.createElement('div'); pill.className='pill';
-        if(st==='won'){const t=document.createElement('div'); t.className='tag'; t.dataset.kind='won'; t.textContent='Won'; pill.appendChild(t);}
-        if(st==='24'){const t=document.createElement('div'); t.className='tag'; t.dataset.kind='24'; t.textContent='2–4 Place'; pill.appendChild(t);}
-
-        const opts=document.createElement('div'); opts.className='options';
-        opts.appendChild(makeOption('Won','won',id,st));
-        opts.appendChild(makeBuildLink(champ));
-
-        card.appendChild(imgwrap); card.appendChild(nm); card.appendChild(pill); card.appendChild(opts);
-        grid.appendChild(card);
+    if ($('search').value !== STATE.filter) $('search').value = STATE.filter;
+    for (const b of document.querySelectorAll('[data-view]')) b.setAttribute('aria-pressed', b.dataset.view === STATE.view);
+    for (const b of document.querySelectorAll('[data-role]')) b.setAttribute('aria-pressed', b.dataset.role === STATE.role);
+    for (const b of document.querySelectorAll('[data-letter]')){
+        const group = STATE.champs.filter(c => c.letter === b.dataset.letter);
+        const w = group.filter(c => isWon(c.id)).length;
+        b.classList.toggle('done', w === group.length);
+        b.title = `${w} / ${group.length} won`;
+        b.setAttribute('aria-pressed', b.dataset.letter === STATE.letter);
     }
 
-    updateUndoRedoButtons();
+    const next = STATE.champs.find(c => !isWon(c.id));
+    $('btnNext').hidden = !next;
+    if (next){ $('btnNext').textContent = `Next: ${next.name}`; $('btnNext').dataset.id = next.id; }
+
+    const items = visibleChamps();
+    $('empty').hidden = !total || items.length !== 0;
+    $('grid').replaceChildren(...items.map(c => {
+        const w = isWon(c.id);
+        const card = el('div', { className:'champ' + (w ? ' won' : '') });
+        card.setAttribute('role', 'listitem');
+        card.dataset.id = c.id;
+        const toggle = el('button', { type:'button', className:'toggle', title: w ? 'Won — click to unmark' : 'Click to mark as won' });
+        toggle.setAttribute('aria-pressed', w);
+        toggle.append(el('img', { src:iconUrl(c.image), alt:'', loading:'lazy' }), el('span', { className:'name', textContent:c.name }));
+        card.append(toggle, el('a', { className:'build', href:buildUrl(c), target:'_blank', rel:'noopener', textContent:'Build ↗', title:`${c.name} Arena build on METAsrc` }));
+        return card;
+    }));
+
+    $('btnUndo').disabled = !STATE.undo.length;
+    $('btnRedo').disabled = !STATE.redo.length;
 }
 
-function makeOption(label,val,id,current){
-    const wrap=document.createElement('label'); wrap.className='opt';
-    const input=document.createElement('input'); input.type='radio'; input.name='opt-'+id;
-    const box=document.createElement('span'); box.className='box';
-    const text=document.createElement('span'); text.textContent=label;
-    if(current===val){ wrap.classList.add('active'); input.checked=true; }
-    wrap.appendChild(input); wrap.appendChild(box); wrap.appendChild(text);
-    wrap.addEventListener('click',e=>{ e.preventDefault(); const cur=STATE.status[id]||'none'; changeSingle(id, cur===val?'none':val); });
-    return wrap;
-}
-
-function makeBuildLink(champ){
-    const link=document.createElement('a'); link.className='opt build-link';
-    link.href=buildUrl(champ);
-    link.target='_blank';
-    link.rel='noopener';
-    const text=document.createElement('span'); text.textContent='Build';
-    link.appendChild(text);
-    return link;
+const cardOf = id => $('grid').querySelector(`[data-id="${CSS.escape(id)}"]`);
+function spotlight(id){
+    $('grid').querySelector('.picked')?.classList.remove('picked');
+    const card = cardOf(id); if (!card) return;
+    card.classList.add('picked');
+    card.scrollIntoView({ block:'center', behavior:'smooth' });
+    card.querySelector('.toggle').focus({ preventScroll:true });
 }
 
 // ---------- UI wiring ----------
 function bindControls(){
-    const search=document.getElementById('search');
-    search.addEventListener('input',()=>{ STATE.filter=search.value; render(); });
+    const search = $('search');
+    search.addEventListener('input', () => { STATE.filter = search.value; render(); });
+    $('themeSelect').addEventListener('change', e => applyTheme(e.target.value));
+    $('btnReset').addEventListener('click', resetFilters);
 
-    const themeSelect = document.getElementById('themeSelect');
-    if (themeSelect){
-        themeSelect.addEventListener('change', e => applyTheme(e.target.value));
-    }
-
-    // Sidebar filters
-    document.querySelector('#flt-won input').addEventListener('change',e=>{ STATE.views.won=e.target.checked; render(); });
-    document.querySelector('#flt-none input').addEventListener('change',e=>{ STATE.views.none=e.target.checked; render(); });
-
-    // Actions — only affect VISIBLE champs
-    document.getElementById('btnCheckAll').addEventListener('click',()=>{
-        changeMany(getVisibleChampionIds(), 'won');
-    });
-    document.getElementById('btnUncheckAll').addEventListener('click',()=>{
-        changeMany(getVisibleChampionIds(), 'none');
+    // Filter buttons (view / role / letter); role and letter toggle off when clicked again
+    document.addEventListener('click', e => {
+        const b = e.target.closest('[data-view],[data-role],[data-letter]'); if (!b) return;
+        if (b.dataset.view) STATE.view = b.dataset.view;
+        if (b.dataset.role) STATE.role = STATE.role === b.dataset.role ? '' : b.dataset.role;
+        if (b.dataset.letter) STATE.letter = STATE.letter === b.dataset.letter ? '' : b.dataset.letter;
+        render();
     });
 
-    // Undo / Redo
-    document.getElementById('btnUndo').addEventListener('click', undo);
-    document.getElementById('btnRedo').addEventListener('click', redo);
-
-    document.getElementById('btnExport').addEventListener('click',()=>{
-        const payload={version:STATE.version,status:STATE.status};
-        const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
-        const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-        a.download='lol-champions-progress.json'; a.click(); URL.revokeObjectURL(a.href);
+    $('grid').addEventListener('click', e => {
+        const id = e.target.closest('.toggle')?.parentElement.dataset.id; if (!id) return;
+        setMany([id], isWon(id) ? 'none' : 'won');
+        const card = cardOf(id);   // gone if the current view filters it out
+        if (card){ card.classList.add('pop'); card.querySelector('.toggle').focus({ preventScroll:true }); }
     });
 
-    document.getElementById('fileImport').addEventListener('change',async e=>{
-        const file=e.target.files?.[0]; if(!file) return;
+    $('btnRandom').addEventListener('click', () => {
+        const pool = visibleChamps().filter(c => !isWon(c.id));
+        if (!pool.length) return note('Nothing left to pick here');
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        spotlight(pick.id);
+        note(`Play ${pick.name}!`);
+    });
+    $('btnNext').addEventListener('click', e => { resetFilters(); spotlight(e.currentTarget.dataset.id); });
+
+    // "More" menu — actions only affect the champions currently shown
+    $('menu').addEventListener('click', e => { if (e.target.closest('.menu-items')) $('menu').open = false; });
+    document.addEventListener('click', e => { if (!e.target.closest('#menu')) $('menu').open = false; });
+    $('btnCheckAll').addEventListener('click', () => setMany(visibleChamps().map(c => c.id), 'won', 'Marked as won — Ctrl+Z to undo'));
+    $('btnUncheckAll').addEventListener('click', () => setMany(visibleChamps().map(c => c.id), 'none', 'Cleared — Ctrl+Z to undo'));
+
+    $('btnExport').addEventListener('click', () => {
+        const blob = new Blob([JSON.stringify({ version:STATE.version, status:STATE.status }, null, 2)], { type:'application/json' });
+        const a = el('a', { href:URL.createObjectURL(blob), download:'lol-champions-progress.json' });
+        a.click(); URL.revokeObjectURL(a.href);
+    });
+    $('btnImport').addEventListener('click', () => $('fileImport').click());
+    $('fileImport').addEventListener('change', async e => {
+        const file = e.target.files?.[0]; if (!file) return;
         try{
-            const text=await file.text();
-            const json=JSON.parse(text);
-            if(json && typeof json==='object' && (json.status||json.checks)){
-                const prev = snapshot(STATE.status);
-                STATE.status=json.status||Object.fromEntries(Object.entries(json.checks).map(([k,v])=>[k, v?'won':'none']));
-                pushHistory(prev);
-                applyStatus(STATE.status, 'Imported');
-            } else alert('Invalid file.');
-        }catch(err){ alert('Failed to import: '+err.message); }
-        finally{ e.target.value=''; }
+            const json = JSON.parse(await file.text());
+            const src = json?.status || json?.checks;   // `checks` = legacy { id: true } format
+            if (!src || typeof src !== 'object') throw new Error('not a progress file');
+            // Imported file is untrusted: keep only "won" flags
+            change(Object.fromEntries(Object.entries(src).filter(([,v]) => v === 'won' || v === true).map(([k]) => [k, 'won'])), 'Imported');
+        }catch(err){ alert('Failed to import: ' + err.message); }
+        finally{ e.target.value = ''; }
     });
 
-    // Global typing -> send to search input
-    document.addEventListener('keypress', e => {
-        const t = e.target.tagName;
-        if (t === 'INPUT' || t === 'TEXTAREA' || e.metaKey || e.ctrlKey || e.altKey) return;
-        search.focus();
-        if (e.key.length === 1) {
-            const start = search.selectionStart ?? search.value.length;
-            const end = search.selectionEnd ?? search.value.length;
-            search.setRangeText(e.key, start, end, 'end');
-            search.dispatchEvent(new Event('input', { bubbles:true }));
+    document.addEventListener('keydown', e => {
+        const key = e.key.toLowerCase();
+        if (e.ctrlKey || e.metaKey){
+            if (e.target === search) return;   // leave native text undo alone
+            if (key === 'z' && !e.shiftKey){ e.preventDefault(); undo(); }
+            else if (key === 'y' || (key === 'z' && e.shiftKey)){ e.preventDefault(); redo(); }
+            return;
         }
-    });
-
-    // Keyboard shortcuts: Undo/Redo
-    document.addEventListener('keydown', (e) => {
-        const z = e.key.toLowerCase() === 'z';
-        const y = e.key.toLowerCase() === 'y';
-        const meta = e.ctrlKey || e.metaKey;
-        if (!meta) return;
-
-        if (z && !e.shiftKey){ e.preventDefault(); undo(); }
-        else if ((z && e.shiftKey) || y){ e.preventDefault(); redo(); }
+        if (key === 'escape' && STATE.filter){ STATE.filter = ''; render(); return; }
+        // Typing anywhere goes to the search box: focusing it here lets the keystroke land in it
+        if (e.key.length === 1 && e.key !== ' ' && !e.altKey && !/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) search.focus();
     });
 }
 
 (async function(){
-    try { applyTheme(loadTheme()); bindControls(); await loadChampions(); render(); }
-    catch(err){ document.getElementById('grid').innerHTML = `<div class="empty">Error: ${err.message}</div>`; console.error(err); }
+    applyTheme(localStorage.getItem(THEME_KEY));
+    bindControls();
+    try {
+        await loadChampions();
+        $('patch').textContent = ` (patch ${STATE.version})`;
+        buildChips();
+        render();
+    } catch(err){
+        $('grid').replaceChildren(el('div', { className:'empty', textContent:`Couldn't load champions: ${err.message}. Check your connection and reload.` }));
+        console.error(err);
+    }
 })();

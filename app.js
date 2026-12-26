@@ -37,7 +37,9 @@ async function loadChampions(){
         .sort((a,b)=> a.name.localeCompare(b.name));
 }
 const iconUrl = img => `https://ddragon.leagueoflegends.com/cdn/${STATE.version}/img/champion/${img}`;
-const buildUrl = champ => `https://www.metasrc.com/lol/arena/build/${champ.id.toLowerCase()}`;
+// METAsrc slugs follow the display name: "Dr. Mundo" -> dr-mundo, "Kai'Sa" -> kaisa, "Nunu & Willump" -> nunu, "Jarvan IV" -> jarvan
+const buildSlug = name => name.replace(/ &.*| IV$/, '').toLowerCase().replace(/[^a-z ]/g, '').replaceAll(' ', '-');
+const buildUrl = champ => `https://www.metasrc.com/lol/arena/champions/${buildSlug(champ.name)}/build`;
 
 // ---------- Status changes with undo / redo ----------
 function commit(newStatus, msg){
@@ -175,7 +177,7 @@ function bindControls(){
         try{
             const json = JSON.parse(await file.text());
             const src = json?.status || json?.checks;   // `checks` = legacy { id: true } format
-            if (!src || typeof src !== 'object') throw new Error('not a progress file');
+            if (!src || typeof src !== 'object' || Array.isArray(src)) throw new Error('not a progress file');
             // Imported file is untrusted: keep only "won" flags
             change(Object.fromEntries(Object.entries(src).filter(([,v]) => v === 'won' || v === true).map(([k]) => [k, 'won'])), 'Imported');
         }catch(err){ alert('Failed to import: ' + err.message); }
